@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Google 同步時數系統</title>
+    
+    <!-- PWA 設定 -->
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="theme-color" content="#4f46e5">
+    <link rel="apple-touch-icon" href="https://cdn-icons-png.flaticon.com/512/2933/2933116.png">
+    <link rel="icon" type="image/png" href="https://cdn-icons-png.flaticon.com/512/2933/2933116.png">
+
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    
+    <!-- Firebase SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, query, addDoc, deleteDoc, updateDoc, arrayUnion, arrayRemove } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        window.fb = { 
+            initializeApp, getAuth, GoogleAuthProvider, signInWithPopup, 
+            onAuthStateChanged, signOut, signInAnonymously, getFirestore, doc, setDoc, 
+            getDoc, collection, onSnapshot, query, addDoc, deleteDoc, updateDoc, arrayUnion, arrayRemove
+        };
+        
+        window.dispatchEvent(new Event('firebase-ready'));
+    </script>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; -webkit-tap-highlight-color: transparent; }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .active-nav { color: #4f46e5; background-color: #f5f3ff; font-weight: bold; }
+        /* PWA 安裝提示動畫 */
+        @keyframes slideUp { from { transform: translateY(100%); } to { transform: translateY(0); } }
+        .install-prompt { animation: slideUp 0.5s ease-out; }
+        /* Modal 動畫 */
+        @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+        .modal-backdrop { animation: fadeIn 0.2s ease-out; }
+    </style>
+</head>
+<body class="bg-slate-100 min-h-screen flex items-center justify-center p-0 md:p-4 select-none">
+    <div id="root" class="w-full max-w-2xl bg-white min-h-screen md:min-h-0 md:rounded-[2.5rem] shadow-2xl relative overflow-hidden flex flex-col text-slate-800"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // 【預設超級管理員 UID】 (備用，防止資料庫設定錯誤時無法登入)
+        const SUPER_ADMIN_UIDS = ["f83134e7-4b7b-4bc3-96b6-5f5c49010041"]; 
+
+        const App = () => {
+            const [user, setUser] = useState(null);
+            const [authLoading, setAuthLoading] = useState(true);
+            const [isOffline, setIsOffline] = useState(false);
+            const [showInstall, setShowInstall] = useState(false);
+            
+            // 核心狀態
+            const [activePageId, setActivePageId] = useState('usage'); // 'usage' 或其他動態 ID
+            const [usageRecords, setUsageRecords] = useState([]);
+            const [dynamicPages, setDynamicPages] = useState([]); // 儲存動態頁面列表
+            const [pageContent, setPageContent] = useState([]);   // 儲存當前頁面的內容
+            const [adminList, setAdminList] = useState([]);       // 儲存管理員 Email 列表
+            const [showSettings, setShowSettings] = useState(false); // 設定面板開關
+
+            const dbRef = useRef(null);
+            const authRef = useRef(null);
+            const appId = typeof __app_id !== 'undefined' ? __app_id : 'usage-tracker-demo-v2';
+
+            // PWA 安裝提示
+            useEffect(() => {
+                const isInStandalone = window.navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches;
+                if (!isInStandalone) setTimeout(() => setShowInstall(true), 3000);
+            }, []);
+
+            // 初始化 Firebase
+            const initFirebase = async () => {
+                if (!window.fb) return;
+                try {
+                    let config = null;
+                    if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+                        try { config = JSON.parse(__firebase_config); } catch(e) {}
+                    }
+                    if (!config) {
+                        setIsOffline(true);
+                        setUser({ uid: 'local-user', email: 'demo@preview', displayName: '預覽用戶' });
+                        setAuthLoading(false);
+                        return;
+                    }
+                    const app = window.fb.initializeApp(config);
+                    authRef.current = window.fb.getAuth(app);
+                    dbRef.current = window.fb.getFirestore(app);
+                    window.fb.onAuthStateChanged(authRef.current, (u) => {
+                        setUser(u);
+                        setAuthLoading(false);
+                    });
+                } catch (err) { console.error(err); setAuthLoading(false); }
+            };
+
+            useEffect(() => {
+                window.fb ? initFirebase() : window.addEventListener('firebase-ready', initFirebase);
+            }, []);
+
+            const login = async () => {
+                if (isOffline) return alert("預覽模式無法登入");
+                try { await window.fb.signInWithPopup(authRef.current, new window.fb.GoogleAuthProvider()); } 
+                catch (e) { alert("登入失敗，請確認網域授權"); }
+            };
+
+            const logout = () => {
+                if (isOffline) return setUser(null);
+                window.fb.signOut(authRef.current);
+            };
+
+            // --- 判斷管理員權限 ---
+            const isAdmin = user && (
+                SUPER_ADMIN_UIDS.includes(user.uid) || 
+                adminList.includes(user.email) || 
+                isOffline
+            );
+
+            // --- 數據監聽 ---
+            useEffect(() => {
+                if (isOffline || !user || !dbRef.current) return;
+                
+                // 1. 監聽個人時數
+                const unsubUsage = window.fb.onSnapshot(
+                    window.fb.collection(dbRef.current, 'artifacts', appId, 'users', user.uid, 'usage'), 
+                    (s) => setUsageRecords(s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => new Date(a.date) - new Date(b.date)))
+                );
+
+                // 2. 監聽動態頁面列表 (metadata)
+                const unsubPages = window.fb.onSnapshot(
+                    window.fb.query(window.fb.collection(dbRef.current, 'artifacts', appId, 'public', 'data', 'pages')),
+                    (s) => setDynamicPages(s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.order - b.order))
+                );
+
+                // 3. 監聽管理員列表 (Settings)
+                const unsubAdmins = window.fb.onSnapshot(
+                    window.fb.doc(dbRef.current, 'artifacts', appId, 'public', 'data', 'settings', 'general'),
+                    (d) => {
+                        if (d.exists() && d.data().admins) setAdminList(d.data().admins);
+                        else setAdminList([]);
+                    }
+                );
+
+                return () => { unsubUsage(); unsubPages(); unsubAdmins(); };
+            }, [user, isOffline]);
+
+            // --- 監聽當前頁面內容 ---
+            useEffect(() => {
+                if (isOffline || !user || !dbRef.current || activePageId === 'usage') {
+                    setPageContent([]);
+                    return;
+                }
+                // 動態頁面的內容集合命名規則：page_content_{pageId}
+                const collectionName = `page_content_${activePageId}`;
+                const unsubContent = window.fb.onSnapshot(
+                    window.fb.collection(dbRef.current, 'artifacts', appId, 'public', 'data', collectionName),
+                    (s) => setPageContent(s.docs.map(d => ({ id: d.id, ...d.data() })))
+                );
+                return () => unsubContent();
+            }, [activePageId, user, isOffline]);
+
+            // --- 動作處理：時數 ---
+            const [newDate, setNewDate] = useState(new Date().toISOString().split('T')[0]);
+            const [newHours, setNewHours] = useState('');
+            const handleAddUsage = async () => {
+                if (!newHours) return;
+                const hours = parseFloat(newHours);
+                if (isOffline) {
+                    setUsageRecords([...usageRecords, { id: Date.now(), date: newDate, hours }].sort((a,b)=>new Date(a.date)-new Date(b.date)));
+                } else {
+                    await window.fb.addDoc(window.fb.collection(dbRef.current, 'artifacts', appId, 'users', user.uid, 'usage'), { date: newDate, hours, timestamp: Date.now() });
+                }
+                setNewHours('');
+            };
+            const handleDeleteUsage = async (id) => {
+                if (!confirm("確定刪除？")) return;
+                if (!isOffline) await window.fb.deleteDoc(window.fb.doc(dbRef.current, 'artifacts', appId, 'users', user.uid, 'usage', id));
+            };
+
+            // --- 動作處理：動態頁面內容 ---
+            const [newItemTitle, setNewItemTitle] = useState('');
+            const [newItemContent, setNewItemContent] = useState('');
+            const handleAddItem = async () => {
+                if (!isAdmin || !newItemTitle) return;
+                if (!isOffline) {
+                    const collectionName = `page_content_${activePageId}`;
+                    await window.fb.addDoc(window.fb.collection(dbRef.current, 'artifacts', appId, 'public', 'data', collectionName), { 
+                        title: newItemTitle, 
+                        content: newItemContent, 
+                        createdAt: Date.now() 
+                    });
+                }
+                setNewItemTitle(''); setNewItemContent('');
+            };
+            const handleDeleteItem = async (id) => {
+                if (!isAdmin || !confirm("確定刪除此項目？")) return;
+                if (!isOffline) {
+                    const collectionName = `page_content_${activePageId}`;
+                    await window.fb.deleteDoc(window.fb.doc(dbRef.current, 'artifacts', appId, 'public', 'data', collectionName, id));
+                }
+            };
+
+            // --- 動作處理：設定面板 (管理員) ---
+            const [adminEmailInput, setAdminEmailInput] = useState('');
+            const [newPageTitle, setNewPageTitle] = useState('');
+            const [newPageIcon, setNewPageIcon] = useState('📄');
+
+            const handleAddAdmin = async () => {
+                if (!adminEmailInput.includes('@')) return alert('請輸入有效的 Email');
+                if (!isOffline) {
+                    const docRef = window.fb.doc(dbRef.current, 'artifacts', appId, 'public', 'data', 'settings', 'general');
+                    // 確保文檔存在，然後更新陣列
+                    await window.fb.setDoc(docRef, { admins: window.fb.arrayUnion(adminEmailInput) }, { merge: true });
+                }
+                setAdminEmailInput('');
+                alert('管理員已新增');
+            };
+
+            const handleAddPage = async () => {
+                if (!newPageTitle) return;
+                if (!isOffline) {
+                    await window.fb.addDoc(window.fb.collection(dbRef.current, 'artifacts', appId, 'public', 'data', 'pages'), {
+                        title: newPageTitle,
+                        icon: newPageIcon,
+                        order: Date.now()
+                    });
+                }
+                setNewPageTitle('');
+            };
+
+            const handleDeletePage = async (pageId) => {
+                if (!confirm("確定刪除整個頁面？該頁面的內容將無法存取。")) return;
+                if (!isOffline) {
+                    await window.fb.deleteDoc(window.fb.doc(dbRef.current, 'artifacts', appId, 'public', 'data', 'pages', pageId));
+                    if (activePageId === pageId) setActivePageId('usage');
+                }
+            };
+
+            // --- Chart 初始化 ---
+            useEffect(() => {
+                if (activePageId === 'usage' && usageRecords.length > 0) {
+                    setTimeout(() => {
+                        const ctx = document.getElementById('usageChart');
+                        if (!ctx) return;
+                        if (window.myChart) window.myChart.destroy();
+                        window.myChart = new Chart(ctx, {
+                            type: 'line',
+                            data: {
+                                labels: usageRecords.map(r => r.date.split('-').slice(1).join('/')),
+                                datasets: [{
+                                    data: usageRecords.map(r => r.hours),
+                                    borderColor: '#4f46e5', backgroundColor: 'rgba(79, 70, 229, 0.1)', fill: true, tension: 0.4
+                                }]
+                            },
+                            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
+                        });
+                    }, 100);
+                }
+            }, [usageRecords, activePageId]);
+
+            // --- 渲染 ---
+            if (authLoading) return <div className="h-screen flex items-center justify-center font-bold text-indigo-600 animate-pulse">系統啟動中...</div>;
+
+            if (!user) return (
+                <div className="flex-1 flex flex-col items-center justify-center p-10 bg-indigo-600 text-white text-center">
+                    <div className="text-6xl mb-6 bg-white/20 p-4 rounded-3xl">📱</div>
+                    <h1 className="text-2xl font-black mb-2">時數管理 App</h1>
+                    <p className="text-indigo-100 mb-10 text-sm">請登入 Google 同步雲端資料</p>
+                    <button onClick={login} className="bg-white text-indigo-600 px-8 py-4 rounded-2xl font-bold shadow-xl flex items-center gap-3 active:scale-95 transition">
+                        使用 Google 登入
+                    </button>
+                </div>
+            );
+
+            const stats = {
+                avg: usageRecords.length ? (usageRecords.reduce((a, b) => a + b.hours, 0) / usageRecords.length).toFixed(1) : 0,
+                max: usageRecords.length ? Math.max(...usageRecords.map(r => r.hours)).toFixed(1) : 0
+            };
+
+            return (
+                <div className="flex flex-col flex-1 h-full overflow-hidden bg-slate-50">
+                    <header className="bg-indigo-600 p-6 pt-12 pb-6 text-white rounded-b-[2rem] shadow-lg shrink-0 z-10 relative">
+                        <div className="flex justify-between items-start">
+                            <div>
+                                <h1 className="text-lg font-black flex items-center gap-2">
+                                    {activePageId === 'usage' ? '📊 使用紀錄' : (
+                                        dynamicPages.find(p => p.id === activePageId) ? 
+                                        `${dynamicPages.find(p => p.id === activePageId).icon} ${dynamicPages.find(p => p.id === activePageId).title}` : '頁面'
+                                    )}
+                                </h1>
+                                <p className="text-[10px] text-indigo-200 mt-1">{user.email}</p>
+                            </div>
+                            <div className="flex gap-2">
+                                {/* 管理員設定按鈕 */}
+                                {isAdmin && (
+                                    <button onClick={() => setShowSettings(true)} className="bg-white/20 hover:bg-white/30 p-2 rounded-full transition">
+                                        ⚙️
+                                    </button>
+                                )}
+                                <button onClick={logout} className="text-[10px] bg-white/20 px-3 py-1 rounded-full h-fit self-center">登出</button>
+                            </div>
+                        </div>
+                    </header>
+
+                    <main className="flex-1 overflow-y-auto no-scrollbar p-6 space-y-6 pb-32">
+                        {activePageId === 'usage' ? (
+                            <>
+                                {/* 固定頁面：時數統計 */}
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div className="bg-white p-4 rounded-2xl shadow-sm border border-indigo-50">
+                                        <p className="text-[10px] text-indigo-400 font-bold uppercase">平均</p>
+                                        <p className="text-2xl font-black text-indigo-900">{stats.avg}h</p>
+                                    </div>
+                                    <div className="bg-white p-4 rounded-2xl shadow-sm border border-rose-50">
+                                        <p className="text-[10px] text-rose-400 font-bold uppercase">最高</p>
+                                        <p className="text-2xl font-black text-rose-900">{stats.max}h</p>
+                                    </div>
+                                </div>
+                                <div className="h-48 bg-white border border-slate-100 rounded-3xl p-4 shadow-sm">
+                                    {usageRecords.length > 0 ? <canvas id="usageChart"></canvas> : <div className="h-full flex items-center justify-center text-slate-300 italic text-sm">尚無數據</div>}
+                                </div>
+                                <div className="bg-white p-4 rounded-3xl shadow-lg flex gap-2 items-end">
+                                    <div className="flex-1 space-y-2">
+                                        <input type="date" value={newDate} onChange={e => setNewDate(e.target.value)} className="w-full p-2 text-xs bg-slate-50 rounded-xl outline-none" />
+                                        <input type="number" placeholder="時數" value={newHours} onChange={e => setNewHours(e.target.value)} className="w-full p-2 text-xs bg-slate-50 rounded-xl outline-none" />
+                                    </div>
+                                    <button onClick={handleAddUsage} className="bg-indigo-600 text-white px-5 py-5 rounded-2xl text-sm font-bold shadow-md active:scale-95 transition">新增</button>
+                                </div>
+                                <div className="space-y-2">
+                                    {usageRecords.slice().reverse().map((r) => (
+                                        <div key={r.id} className="flex justify-between items-center p-4 bg-white rounded-2xl shadow-sm">
+                                            <span className="text-sm font-medium text-slate-500">{r.date}</span>
+                                            <div className="flex items-center gap-3">
+                                                <span className="font-black text-indigo-600">{r.hours} hr</span>
+                                                <button onClick={() => handleDeleteUsage(r.id)} className="text-slate-300 hover:text-rose-400">✕</button>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </>
+                        ) : (
+                            <div className="space-y-4">
+                                {/* 動態頁面：內容列表 */}
+                                {isAdmin && (
+                                    <div className="bg-indigo-50 p-4 rounded-2xl space-y-2 border border-indigo-100 shadow-inner">
+                                        <p className="text-xs font-bold text-indigo-600">新增內容 (僅管理員可見)</p>
+                                        <input placeholder="標題 / 描述" value={newItemTitle} onChange={e => setNewItemTitle(e.target.value)} className="w-full p-2 rounded-lg text-sm" />
+                                        <input placeholder="連結 (選填)" value={newItemContent} onChange={e => setNewItemContent(e.target.value)} className="w-full p-2 rounded-lg text-sm" />
+                                        <button onClick={handleAddItem} className="w-full bg-indigo-600 text-white py-2 rounded-lg text-sm font-bold">發布</button>
+                                    </div>
+                                )}
+                                {pageContent.length === 0 && <div className="text-center text-slate-400 py-10 italic">本頁面尚無內容</div>}
+                                {pageContent.map((item) => (
+                                    <div key={item.id} className="bg-white p-4 rounded-2xl shadow-sm flex justify-between items-center">
+                                        <div className="flex-1 overflow-hidden">
+                                            <h3 className="font-bold text-slate-700 truncate">{item.title}</h3>
+                                            {item.content && <a href={item.content} target="_blank" className="text-xs text-indigo-500 underline truncate block">{item.content}</a>}
+                                        </div>
+                                        {isAdmin && <button onClick={() => handleDeleteItem(item.id)} className="text-rose-400 p-2 ml-2 hover:bg-rose-50 rounded-lg shrink-0">✕</button>}
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </main>
+
+                    {/* 管理員設定 Modal */}
+                    {showSettings && isAdmin && (
+                        <div className="fixed inset-0 z-50 flex items-end md:items-center justify-center pointer-events-none">
+                            <div className="absolute inset-0 bg-black/50 modal-backdrop pointer-events-auto" onClick={() => setShowSettings(false)}></div>
+                            <div className="bg-white w-full max-w-md p-6 rounded-t-3xl md:rounded-3xl shadow-2xl z-50 pointer-events-auto max-h-[85vh] overflow-y-auto">
+                                <div className="flex justify-between items-center mb-6">
+                                    <h2 className="text-xl font-bold flex items-center gap-2">⚙️ 系統設定</h2>
+                                    <button onClick={() => setShowSettings(false)} className="bg-slate-100 p-2 rounded-full text-slate-500">✕</button>
+                                </div>
+
+                                <div className="space-y-8">
+                                    {/* 1. 管理頁面 */}
+                                    <section className="space-y-3">
+                                        <h3 className="text-sm font-bold text-slate-400 uppercase tracking-widest">頁面管理</h3>
+                                        <div className="flex gap-2">
+                                            <input placeholder="圖示 (e.g. 📢)" value={newPageIcon} onChange={e => setNewPageIcon(e.target.value)} className="w-16 p-3 bg-slate-50 rounded-xl text-center outline-none" />
+                                            <input placeholder="新頁面名稱" value={newPageTitle} onChange={e => setNewPageTitle(e.target.value)} className="flex-1 p-3 bg-slate-50 rounded-xl outline-none" />
+                                            <button onClick={handleAddPage} className="bg-indigo-600 text-white px-4 rounded-xl font-bold">+</button>
+                                        </div>
+                                        <div className="space-y-2">
+                                            <div className="flex items-center p-3 bg-indigo-50 rounded-xl border border-indigo-100 opacity-70">
+                                                <span className="mr-3">📊</span>
+                                                <span className="font-bold text-indigo-900 flex-1">使用紀錄 (系統核心)</span>
+                                                <span className="text-xs text-indigo-400">鎖定</span>
+                                            </div>
+                                            {dynamicPages.map(p => (
+                                                <div key={p.id} className="flex items-center p-3 bg-white border rounded-xl">
+                                                    <span className="mr-3">{p.icon}</span>
+                                                    <span className="font-bold text-slate-700 flex-1">{p.title}</span>
+                                                    <button onClick={() => handleDeletePage(p.id)} className="text-rose-500 text-sm px-2">刪除</button>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </section>
+
+                                    <hr className="border-slate-100" />
+
+                                    {/* 2. 管理員名單 */}
+                                    <section className="space-y-3">
+                                        <h3 className="text-sm font-bold text-slate-400 uppercase tracking-widest">管理員權限</h3>
+                                        <div className="flex gap-2">
+                                            <input placeholder="輸入 Email 新增管理員" value={adminEmailInput} onChange={e => setAdminEmailInput(e.target.value)} className="flex-1 p-3 bg-slate-50 rounded-xl outline-none text-sm" />
+                                            <button onClick={handleAddAdmin} className="bg-slate-800 text-white px-4 rounded-xl font-bold text-sm">新增</button>
+                                        </div>
+                                        <div className="flex flex-wrap gap-2">
+                                            {SUPER_ADMIN_UIDS.map(uid => (
+                                                <span key={uid} className="text-[10px] bg-slate-100 text-slate-400 px-2 py-1 rounded-lg">Root (UID: {uid.substr(0,4)}..)</span>
+                                            ))}
+                                            {adminList.map(email => (
+                                                <span key={email} className="text-[10px] bg-indigo-100 text-indigo-600 px-2 py-1 rounded-lg border border-indigo-200">{email}</span>
+                                            ))}
+                                        </div>
+                                    </section>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* 安裝提示 */}
+                    {showInstall && (
+                        <div className="install-prompt fixed bottom-24 left-4 right-4 bg-slate-900 text-white p-4 rounded-2xl shadow-2xl flex justify-between items-center z-40">
+                            <div><p className="font-bold text-sm">安裝 App</p><p className="text-xs text-slate-300">加入主畫面使用</p></div>
+                            <button onClick={() => setShowInstall(false)} className="bg-indigo-500 px-4 py-2 rounded-xl text-xs font-bold">知道了</button>
+                        </div>
+                    )}
+
+                    {/* 動態導航欄 */}
+                    <nav className="fixed bottom-0 w-full bg-white/90 backdrop-blur-md border-t border-slate-100 flex justify-around p-2 pb-8 rounded-t-[2rem] shadow-[0_-10px_30px_rgba(0,0,0,0.1)] z-20 overflow-x-auto no-scrollbar">
+                        {/* 1. 固定頁面 */}
+                        <button onClick={() => setActivePageId('usage')} className={`flex flex-col items-center gap-1 p-2 min-w-[64px] rounded-2xl transition shrink-0 ${activePageId === 'usage' ? 'active-nav' : 'text-slate-400'}`}>
+                            <span className="text-xl">📊</span><span className="text-[10px]">紀錄</span>
+                        </button>
+                        
+                        {/* 2. 動態頁面 */}
+                        {dynamicPages.map(p => (
+                            <button key={p.id} onClick={() => setActivePageId(p.id)} className={`flex flex-col items-center gap-1 p-2 min-w-[64px] rounded-2xl transition shrink-0 ${activePageId === p.id ? 'active-nav' : 'text-slate-400'}`}>
+                                <span className="text-xl">{p.icon}</span><span className="text-[10px] truncate max-w-[60px]">{p.title}</span>
+                            </button>
+                        ))}
+                    </nav>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
